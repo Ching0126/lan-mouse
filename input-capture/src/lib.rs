@@ -39,7 +39,7 @@ pub type CaptureHandle = u64;
 pub enum CaptureEvent {
     /// capture on this capture handle is now active
     Begin,
-    /// capture began at a physical edge distinct from the client's logical position
+    /// capture began at a physical monitor edge
     BeginAt(Position),
     /// input event coming from capture handle
     Input(Event),
