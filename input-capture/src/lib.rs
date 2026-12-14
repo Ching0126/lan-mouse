@@ -39,6 +39,8 @@ pub type CaptureHandle = u64;
 pub enum CaptureEvent {
     /// capture on this capture handle is now active
     Begin,
+    /// capture began at a physical edge distinct from the client's logical position
+    BeginAt(Position),
     /// input event coming from capture handle
     Input(Event),
 }
@@ -47,6 +49,7 @@ impl Display for CaptureEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
+            CaptureEvent::BeginAt(edge) => write!(f, "begin capture at {edge}"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
         }
     }
@@ -58,6 +61,14 @@ pub enum Position {
     Right,
     Top,
     Bottom,
+}
+
+/// An exposed edge of a numbered Windows display routed to a configured client position.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct WindowsEdge {
+    pub display: u32,
+    pub edge: Position,
+    pub client_position: Position,
 }
 
 impl Position {
@@ -201,6 +212,11 @@ impl InputCapture {
         })
     }
 
+    /// Set the edge routes used by the Windows capture backend.
+    pub fn set_windows_edges(&mut self, edges: Vec<WindowsEdge>) {
+        self.capture.set_windows_edges(edges);
+    }
+
     /// check whether the given keys are pressed
     pub fn keys_pressed(&self, keys: &[scancode::Linux]) -> bool {
         keys.iter().all(|k| self.pressed_keys.contains(k))
@@ -278,6 +294,7 @@ impl Stream for InputCapture {
 
 #[async_trait]
 trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + Unpin {
+    fn set_windows_edges(&mut self, _edges: Vec<WindowsEdge>) {}
     /// create a new client with the given id
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError>;
 

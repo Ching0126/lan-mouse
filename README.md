@@ -415,6 +415,37 @@ port = 4242
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
 
+### Windows display edges
+
+By default, Windows uses the outer edges of the entire desktop. Add `[[windows_edges]]`
+entries to use specific monitor edges. `display` is the number shown by **Identify** in
+Windows Display settings. `client_position` refers to the `position` of an active client.
+A client with explicit routes is reached only through its listed edges. Windows keeps
+pointer movement between adjacent local monitors local.
+
+For example, a client to the right of display 1 and below display 2 can use both edges:
+
+```toml
+[[clients]]
+position = "right"
+ips = ["192.168.1.20"]
+activate_on_startup = true
+
+[[windows_edges]]
+display = 1
+edge = "right"
+client_position = "right"
+
+[[windows_edges]]
+display = 2
+edge = "bottom"
+client_position = "right"
+```
+
+The receiving device uses the opposite edge to hand control back. The example uses
+its left edge after leaving display 1 and its top edge after leaving display 2.
+The receiver can run the regular Lan Mouse 0.11.0 release.
+
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
 - [x] respect xdg-config-home for config file location.

@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::task::ready;
 use tokio::sync::mpsc::{Receiver, channel};
 
-use super::{Capture, CaptureError, CaptureEvent, Position};
+use super::{Capture, CaptureError, CaptureEvent, Position, WindowsEdge};
 
 mod display_util;
 mod event_thread;
@@ -19,6 +19,10 @@ pub struct WindowsInputCapture {
 
 #[async_trait]
 impl Capture for WindowsInputCapture {
+    fn set_windows_edges(&mut self, edges: Vec<WindowsEdge>) {
+        self.event_thread.set_windows_edges(edges);
+    }
+
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
         self.event_thread.create(pos);
         Ok(())

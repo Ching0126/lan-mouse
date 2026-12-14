@@ -55,7 +55,15 @@ struct ConfigToml {
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
+    windows_edges: Option<Vec<TomlWindowsEdge>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
+struct TomlWindowsEdge {
+    display: std::num::NonZeroU32,
+    edge: Position,
+    client_position: Position,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -468,6 +476,21 @@ impl Config {
             .into_iter()
             .flatten()
             .map(From::<TomlClient>::from)
+            .collect()
+    }
+
+    /// physical Windows display edges associated with configured client positions
+    pub fn windows_edges(&self) -> Vec<input_capture::WindowsEdge> {
+        self.config_toml
+            .as_ref()
+            .and_then(|config| config.windows_edges.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|route| input_capture::WindowsEdge {
+                display: route.display.get(),
+                edge: crate::capture::to_capture_pos(route.edge),
+                client_position: crate::capture::to_capture_pos(route.client_position),
+            })
             .collect()
     }
 

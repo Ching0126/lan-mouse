@@ -7,6 +7,7 @@ use std::{
 use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    WindowsEdge,
 };
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
@@ -61,6 +62,7 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    SetWindowsEdges(Vec<WindowsEdge>),
 }
 
 impl Capture {
@@ -68,6 +70,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        windows_edges: Vec<WindowsEdge>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -81,7 +84,9 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
+            return_position: None,
             state: Default::default(),
+            windows_edges,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -137,6 +142,10 @@ impl Capture {
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
+
+    pub(crate) fn set_windows_edges(&self, edges: Vec<WindowsEdge>) {
+        let _ = self.request_tx.send(CaptureRequest::SetWindowsEdges(edges));
+    }
 }
 
 /// debounce a statement `$st`, i.e. the statement is executed only if the
@@ -165,7 +174,9 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
+    return_position: Option<lan_mouse_proto::Position>,
     state: State,
+    windows_edges: Vec<WindowsEdge>,
 }
 
 impl CaptureTask {
@@ -214,6 +225,7 @@ impl CaptureTask {
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
+                        CaptureRequest::SetWindowsEdges(edges) => self.windows_edges = edges,
                     },
                     _ = self.cancellation_token.cancelled() => return,
                 }
@@ -227,6 +239,7 @@ impl CaptureTask {
             r = InputCapture::new(self.backend) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
+        capture.set_windows_edges(self.windows_edges.clone());
 
         let _capture_guard = DropGuard::new(
             self.event_tx.clone(),
@@ -307,6 +320,12 @@ impl CaptureTask {
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
+                    CaptureRequest::SetWindowsEdges(edges) => {
+                        if self.windows_edges != edges {
+                            capture.set_windows_edges(edges.clone());
+                            self.windows_edges = edges;
+                        }
+                    }
                 },
                 _ = self.cancellation_token.cancelled() => break,
             }
@@ -327,7 +346,12 @@ impl CaptureTask {
             return self.release_capture(capture).await;
         }
 
-        if event == CaptureEvent::Begin {
+        let entry_edge = match event {
+            CaptureEvent::Begin => Some(self.get_pos(handle)),
+            CaptureEvent::BeginAt(edge) => Some(edge),
+            CaptureEvent::Input(_) => None,
+        };
+        if entry_edge.is_some() {
             self.event_tx
                 .send(ICaptureEvent::CaptureBegin(handle))
                 .expect("channel closed");
@@ -346,7 +370,7 @@ impl CaptureTask {
         }
 
         // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
+        if entry_edge.is_some() && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.event_tx
@@ -354,10 +378,18 @@ impl CaptureTask {
                 .expect("channel closed");
         }
 
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
+        if let Some(edge) = entry_edge {
+            self.return_position = Some(to_proto_pos(edge.opposite()));
+            if matches!(event, CaptureEvent::BeginAt(_)) {
+                self.state = State::WaitingForAck;
+            }
+        }
+        let opposite_pos = self
+            .return_position
+            .unwrap_or_else(|| to_proto_pos(self.get_pos(handle).opposite()));
 
         let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Begin | CaptureEvent::BeginAt(_) => ProtoEvent::Enter(opposite_pos),
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
                 State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
@@ -374,6 +406,7 @@ impl CaptureTask {
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.return_position = None;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Synthesize key-up events for every key still held in the
@@ -431,7 +464,7 @@ enum State {
     Sending,
 }
 
-fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
+pub(crate) fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
     match pos {
         lan_mouse_ipc::Position::Left => input_capture::Position::Left,
         lan_mouse_ipc::Position::Right => input_capture::Position::Right,

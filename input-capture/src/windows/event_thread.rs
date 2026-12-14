@@ -31,7 +31,10 @@ use input_event::{
     scancode::{self, Linux},
 };
 
-use super::{CaptureEvent, Position, display_util};
+use super::{
+    CaptureEvent, Position, WindowsEdge,
+    display_util::{self, Display},
+};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -60,6 +63,10 @@ impl EventThread {
 
     pub(crate) fn destroy(&self, pos: Position) {
         self.client_update(ClientUpdate::Destroy(pos));
+    }
+
+    pub(crate) fn set_windows_edges(&self, edges: Vec<WindowsEdge>) {
+        self.client_update(ClientUpdate::SetWindowsEdges(edges));
     }
 
     fn exit(&self) {
@@ -96,6 +103,7 @@ enum RequestType {
 enum ClientUpdate {
     Create(Position),
     Destroy(Position),
+    SetWindowsEdges(Vec<WindowsEdge>),
 }
 
 fn blocking_send_event(pos: Position, event: CaptureEvent) {
@@ -112,6 +120,7 @@ fn try_send_event(
 thread_local! {
     /// all configured clients
     static CLIENTS: RefCell<HashSet<Position>> = RefCell::new(HashSet::new());
+    static WINDOWS_EDGES: RefCell<Vec<WindowsEdge>> = const { RefCell::new(Vec::new()) };
     /// currently active client
     static ACTIVE_CLIENT: Cell<Option<Position>> = const { Cell::new(None) };
     /// input event channel
@@ -121,7 +130,7 @@ thread_local! {
     /// previous mouse position
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
-    static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    static DISPLAYS: RefCell<(Vec<Display>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
 
 fn get_msg() -> Option<MSG> {
@@ -277,10 +286,27 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     /* check if a client was activated */
     let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
         update_display_regions(displays, generation);
-        display_util::entered_barrier(prev_pos, curr_pos, displays)
+        WINDOWS_EDGES.with_borrow(|edges| {
+            if !edges.is_empty() {
+                if let Some(route) =
+                    display_util::entered_mapped_edge(prev_pos, curr_pos, displays, edges)
+                {
+                    return Some((
+                        route.client_position,
+                        CaptureEvent::BeginAt(route.edge),
+                        Some(route.display),
+                    ));
+                }
+            }
+            let pos = display_util::entered_barrier(prev_pos, curr_pos, displays)?;
+            if edges.iter().any(|route| route.client_position == pos) {
+                return None;
+            }
+            Some((pos, CaptureEvent::Begin, None))
+        })
     });
 
-    let Some(pos) = entered else {
+    let Some((pos, event, display)) = entered else {
         return ret;
     };
 
@@ -298,8 +324,10 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
-    let active = ACTIVE_CLIENT.get().expect("active client");
-    blocking_send_event(active, CaptureEvent::Begin);
+    if let (Some(display), CaptureEvent::BeginAt(edge)) = (display, event) {
+        log::info!("entered configured edge: DISPLAY{display} {edge} (client: {pos})");
+    }
+    blocking_send_event(pos, event);
 
     ret
 }
@@ -365,7 +393,7 @@ unsafe extern "system" fn window_proc(
 
 static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);
 
-fn update_display_regions(displays: &mut Vec<RECT>, generation: &mut i32) {
+fn update_display_regions(displays: &mut Vec<Display>, generation: &mut i32) {
     let global_generation = DISPLAY_RESOLUTION_GENERATION.load(Ordering::Acquire);
     if *generation != global_generation {
         enumerate_displays(displays);
@@ -374,7 +402,7 @@ fn update_display_regions(displays: &mut Vec<RECT>, generation: &mut i32) {
     }
 }
 
-fn enumerate_displays(display_rects: &mut Vec<RECT>) {
+fn enumerate_displays(display_rects: &mut Vec<Display>) {
     display_rects.clear();
     unsafe {
         let mut devices = vec![];
@@ -402,17 +430,26 @@ fn enumerate_displays(display_rects: &mut Vec<RECT>) {
             );
             if ret == FALSE {
                 log::warn!("no display mode");
+                continue;
             }
 
+            let name = String::from_utf16_lossy(&device);
+            let number = name
+                .trim_end_matches('\0')
+                .strip_prefix(r"\\.\DISPLAY")
+                .and_then(|n| n.parse().ok());
             let pos = dev_mode.Anonymous1.Anonymous2.dmPosition;
             let (x, y) = (pos.x, pos.y);
             let (width, height) = (dev_mode.dmPelsWidth, dev_mode.dmPelsHeight);
 
-            display_rects.push(RECT {
-                left: x,
-                right: x + width as i32,
-                top: y,
-                bottom: y + height as i32,
+            display_rects.push(Display {
+                number,
+                bounds: RECT {
+                    left: x,
+                    right: x + width as i32,
+                    top: y,
+                    bottom: y + height as i32,
+                },
             });
         }
     }
@@ -430,6 +467,9 @@ fn update_clients(request: ClientUpdate) {
                 }
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
+        }
+        ClientUpdate::SetWindowsEdges(edges) => {
+            WINDOWS_EDGES.replace(edges);
         }
     }
 }
